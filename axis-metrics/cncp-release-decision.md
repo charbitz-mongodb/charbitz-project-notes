@@ -10,13 +10,13 @@ Context: [DEVPROD-46015](https://jira.mongodb.org/browse/DEVPROD-46015) (CNCP si
 
 ## Summary
 
-The first release of the DevProd metrics dashboard shows the CI failures metric for Evergreen only. CNCP gets a separate metric, the pipeline failure
+The first release of the DevProd metrics dashboard shows the CI (conitnuous integration) failures metric for Evergreen only. CNCP gets a separate metric, the pipeline failure
 rate, in a later release.
 
 ## Background
 
 We want to know how often a commit fails between its merge to `master` and its
-deployment to production. The dashboard's metric for this is **CI (continuous integration) failures
+deployment to production. The dashboard's metric for this is **CI failures
 after PR approval**: the share of CI runs on approved changes that end in a
 failure that the change caused, at merge and after merge. On Evergreen, it
 counts tasks. On CNCP, the dashboard computes two job rates: one for test jobs and one
@@ -94,9 +94,21 @@ Constraints:
 * The data warehouse (`iceberg.raw_github`) usually keeps only the last
   attempt of a run. Of 183 runs with a re-run, only 11 have jobs from an
   earlier attempt. The runs table also keeps only the last attempt.
-* To count every attempt, the data must include the jobs of every attempt. The
-  GitHub jobs API returns them with `filter=all`, and the loader probably uses
-  the default, `filter=latest`. We do not yet know which team owns the loader.
+* The Data Pipelines Engineering team (DPIPE) owns the `raw_github` tables
+  and their loader, the
+  [`raw_github` DAG](https://github.com/10gen/dw-airflow/blob/staging/dags/raw_github.py)
+  in `10gen/dw-airflow`
+  ([Pipelines and Processes](https://wiki.corp.mongodb.com/spaces/ADS/pages/385851483/Pipelines+and+Processes#PipelinesandProcesses-GitHub)).
+* The loader loses earlier attempts in two ways:
+  * The runs table uses `run_id` as its primcommary key and replaces the row on
+    each load, so a re-run overwrites the earlier attempt.
+  * The jobs table uses `job_id` as its primary key. The jobs of each attempt
+    have new IDs, so no load overwrites them, but the loader does not read
+    them. The GitHub jobs API returns them only with `filter=all`, and the
+    loader probably uses the default, `filter=latest`. We have not seen the
+    extraction code to confirm this.
+* The jobs carry `run_attempt`, so the pipeline failure rate needs only the
+  jobs table fix.
 * The dashboard's own collector already reads `actions/runs` in `10gen/mms`
   from the GitHub API, with its own GitHub App credential.
 * The dashboard computes two CNCP rates, after merge only, last attempt
@@ -140,9 +152,10 @@ team reviews it.
 Before we can build the later metric, the data must keep every attempt. There
 are two ways to get this data:
 
-* **The loader change.** The owner of the `raw_github` loader changes it to
-  read jobs with `filter=all`. The change is small, but we must first find the
-  owner (questionnaire question 6), and the work is on their schedule.
+* **The loader change.** DPIPE changes the `raw_github` loader to read jobs
+  with `filter=all`. The change is probably small, and we know whom to ask,
+  but the work is on DPIPE's schedule. The runs table fix (a primary key of
+  `run_id` and `run_attempt`) is not necessary for this metric.
 * **The collector-side workaround.** The dashboard's collector reads the jobs
   of each `systems-*-deploy.yml` run on push to `master` with `filter=all`, and
   writes them to its own collection. The collector already calls the GitHub
@@ -152,7 +165,7 @@ are two ways to get this data:
   we own one more ingestion path.
 
 We start with the collector-side workaround, because it does not depend on
-another team. If the loader change lands later, we can move to the loader and
+another team's schedule. If the loader change lands later, we can move to the loader and
 remove the workaround.
 
 ### Option 2: CNCP included in the CI failures metric, proposals as written
@@ -189,7 +202,7 @@ by up to 7 points when the attempt data arrives.
 
 | Option | CNE sign-off | Correct with current data | Comparable across CI systems | Low cost now |
 |-|-|-|-|-|
-| **1: out now, pipeline rate later** | Possible, we propose the unit and the CNE team reviews it | Yes, nothing ships until the data is complete | No | Yes, hide UI series |
+| **1: out now, pipeline rate later** | Possible, we propose the method and the CNE team reviews it | Yes, nothing ships until the data is complete | No | Yes, hide UI series |
 | **2: proposals as written** | Not as written, the feedback asks for re-run, not-caused and deploy failures | Yes, for the CI part | No, see the one-pager | Yes, small processor change |
 | **3: run conclusions now** | Not as written, the feedback asks for re-run failures | No, earlier attempts are missing | No | Medium, new processor |
 
@@ -231,16 +244,12 @@ the test stage appears next to the deploy stages.
 
 These are the known risks that come from choosing option 1:
 
-1. No data source has the earlier attempts of a run today. The warehouse keeps
-   only the last attempt, so a failure that a re-run cleared is lost. Until we
-   load every attempt, the pipeline failure rate cannot count the failures
-   that the CNE team says matter. The loader change depends on an owner whom
-   we have not found. The collector-side workaround removes this dependency,
-   but only if we plan it into the next release.
+1. We haven't yet estimated the complexity of the loader change. The cause
+   (`filter=latest`) is our inference from the data, and we have not seen the
+   extraction code. The collector-side workaround does not depend on a loader change, but only if we plan it into the next release.
 2. The project delivery date slips further, at a time when the project is
-   already delayed. Option 1 keeps the first release on schedule, because the
-   first release does not wait for CNCP. But if the attempt data comes late,
-   the CNCP part of the project slips with it.
+   already delayed. Option 1 keeps the first release closer to on-schedule because the
+   first release does not depend on CNCP. 
 
 ### Open questions
 
