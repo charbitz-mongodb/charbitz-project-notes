@@ -171,6 +171,52 @@ Research date: 2026-11-23. Scope: systems that read from or call Backstage, or d
 | Confluence / docs referencing Backstage onboarding | DevProd DevEx | Doc dependency: wiki pages 384993640 (Backstage) and 384993763 (Onboarding your Services & Documentation into Backstage) teach the templates flow and manual `catalog-info.yaml` onboarding that Phase 1 freezes; `docs/self-service.md` in-repo covers the same flow. | https://wiki.corp.mongodb.com/spaces/DBDEVPROD/pages/384993763 ; https://wiki.corp.mongodb.com/spaces/DBDEVPROD/pages/384993640 | Phase 1 | Add deprecation notices to both pages when the freeze ships (Confluence edits are outside the repo). |
 | Mothra team-data migration target (10gen/team-data) | Services & Integrations (inferred; consumed by FWS) | Not a consumer — the replacement. One-time `scripts/seed_from_backstage.py` read a snapshot of `kind=Group,spec.type=mothra-team` from the prod catalog API (`/api/catalog/entities/by-query`, `x-kanopy-authorization` header) to seed team YAMLs, CODEOWNERS and a chase list. | https://github.com/10gen/team-data/blob/main/scripts/seed_from_backstage.py | None (for Phases 1-2) | Confirm the seed is complete so the Mothra integration can be cut; re-run is not possible after shutdown. |
 
+### Mesh-entitled callers (prod cluster, read 2026-11-24)
+
+Every in-cluster caller needs an approved ServiceEntitlementRequest, and Kanopy turns each approved request into an Istio AuthorizationPolicy in the `backstage` namespace. Read with `kubectl --context api.prod.corp.mongodb.com -n backstage get authorizationpolicies.security.istio.io`. Listing the requests cluster-wide is forbidden for my user, so the policies are the source. Ten policies admit callers to `backstage-web-app`:
+
+| Caller | Source principal | Paths | Registered in `service-users.yaml`? |
+|---|---|---|---|
+| Foliage Web Services web app | `cloud-build/sa/foliage-web-services-webapp-sa` | `/*` | No. The file annotates `foliage-web-services-webapp-web-app-sa`, which does not match. |
+| Foliage codeowners validation cron | `cloud-build/sa/foliage-web-services-codeowners-validation` | `/*` | No |
+| Foliage Jira team validation cron | `cloud-build/sa/foliage-web-services-jira-team-validation` | `/*` | No |
+| Mothra cron | `dbeng-pm/sa/mothra-cron-sa` | `/api/catalog/*` | Yes |
+| Mothra web app | `dbeng-pm/sa/mothra-web-app-sa` | `/api/catalog/*` | Yes |
+| URP API | `devprod-infra/sa/urp-sa` | `/*` | No |
+| URP synctool worker | `devprod-infra/sa/urp-worker-synctool-sa` | `/*` | Yes |
+| DevProd MCP Gateway | `devprod-mcp-gateway/sa/devprod-mcp-gateway-sa` | `/*` | No. The file has `devprod-platform/sa/debugging-mcp-sa`, which has no prod policy. |
+| Minos backend | `minos/sa/minos-backend*` | `/api/catalog/*` | No |
+| Secateur worker | `secateur/sa/secateur-worker` | `/api/catalog/*` | No |
+
+Secateur (10gen/secateur, ProdSec's PR security reviewer) was not in this inventory before. Its policy is approved for catalog reads; which entities it reads is not yet observed in code.
+
+An unregistered SPIFFE caller resolves to `user:default/kanopy-service-account` (`packages/kanopy-auth/src/principalResolver/principalResolver.ts:100-105`) unless the request also carries a user JWT, as the MCP Gateway sends. The resolver does not log the SPIFFE subject, so Backstage logs cannot tell these callers apart.
+
+The remaining policies admit only the Istio ingress gateways (`routing/sa/istio-ingressgateway-{user,public}-service-account`). Traffic through them is browser traffic and scripts that send a user's Kanopy token (for example the mms `sentry-mothra-jira-routing` skill's curl). Those requests resolve to the user's entity ref, which is what the Splunk query below is for.
+
+Not checked: the staging cluster's policies.
+
+### Splunk query for ingress callers (not yet run)
+
+The catalog backend writes an audit event per request with `actor.actorId` (resolved entity ref), `actor.userAgent` and `request.url` (`@backstage/plugin-catalog-backend` `createRouter.cjs.js`; fields from `@backstage/backend-defaults` `DefaultAuditorService.cjs.js:23-40`). Entity reads are severity `low`, which maps to the `debug` log level by default, and prod config sets no `auditor.severityLogLevelMappings`. Run the count first to see whether the read events reach Splunk at all:
+
+```
+index=backstage-prod container_name=backstage isAuditEvent=true plugin=catalog earliest=-30d
+| stats count by eventId, severityLevel
+```
+
+If `entity-fetch` rows appear, group the non-browser callers:
+
+```
+index=backstage-prod container_name=backstage isAuditEvent=true plugin=catalog status=initiated earliest=-30d
+| search NOT "actor.userAgent"="Mozilla*"
+| stats count, dc(request.url) as distinct_urls, values(eventId) as events, latest(_time) as last_seen by "actor.actorId", "actor.userAgent"
+| convert ctime(last_seen)
+| sort - count
+```
+
+If only `entity-mutate` and `location-*` rows appear, the read side needs `backend.auditor.severityLogLevelMappings.low: info` in `app-config.production.yaml` for a sampling window.
+
 ### Ruled out (checked, no Backstage dependency found)
 
 | System | Owner team | What was checked | Evidence |
@@ -189,7 +235,7 @@ Research date: 2026-11-23. Scope: systems that read from or call Backstage, or d
 - Helix / Genome / GOSRE — wfutils validates against Backstage-format catalog entities in `.infra/catalog/` (xgen-cloud/gosre), and SRE tickets cover "backstage entities in kubernetes" (SRE-25601, SRE-25600, SRE-19993, SRE-25641); Genome is described as Helix's "own flavor" of Backstage. Unconfirmed: whether Genome reads the devprod-idp instance or only the entity format from repo YAMLs. Settle with the Genome architecture doc (https://docs.google.com/document/d/17fAHEB1xNoEY8pn6rmdD_dJOj5-EHAD6VXywyl__C68) and wfutils source.
 - Fern (DEVPROD-45007, Backlog) — "fern prefers Backstage + Helix definitions over the legacy per-service catalog"; which Backstage it reads and whether any Fern code does today is unobserved. Settle with the Fern catalog code in the mms repo.
 - ArmorCode (ProdSec POV, RNDSEC-4130, In Progress) — research lists Backstage among "secondary integrations" alongside Aegis, Minos, HackerOne, Drone; no integration code observed. Settle with the ArmorCode POV outcome.
-- Unlogged direct catalog API callers — service accounts in `backstage/packages/backend/service-accounts/service-users.yaml` are SPIFFE-annotated (urp-worker-synctool, debugging-mcp, mothra-web-app, mothra-cron, foliage-web-services, generic kanopy-service-account); no static external-access tokens exist in prod config (auth is CorpSecure/Okta JWT via `x-kanopy-internal-authorization`). Any caller not identified above would appear only in runtime logs. Settle with catalog API request logs grouped by SPIFFE identity / `x-kanopy-authorization` claims in Splunk or Honeycomb for both prod and staging hosts, filtered on `/api/catalog` paths.
+- Direct catalog API callers through the ingress (user tokens) — the in-cluster callers are settled by the mesh policies above. Callers that come through the ingress with a user's Kanopy token are still unknown. Settle with the Splunk query above.
 - Jira automations and standalone Slack bots — the only observed path is Mothra (webhooks → Jira/Slack) using Backstage team data, covered by the Mothra row; no separate Jira automation rule or Slack bot calling Backstage was found in code search or Glean. Settle with the same API request logs.
 
 ### Notes
