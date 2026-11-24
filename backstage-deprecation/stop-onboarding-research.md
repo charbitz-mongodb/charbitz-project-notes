@@ -232,7 +232,22 @@ Second query above, run 2026-11-24. 6,080 `initiated` events in 8 groups. `entit
 | `user:default/kanopy-service-account` | OpenAPI-Generator/1.0.0/python | 7 | entity-fetch | 1 |
 | `user:default/kanopy-service-account` | python-httpx/0.28.1 | 4 | entity-fetch | 2 |
 
-No user entity refs and no unauthenticated callers appear in this window: no scripted user calls through the ingress in these 24 hours. The four `kanopy-service-account` rows are unregistered mesh callers from the table above. The OpenAPI-Generator row matches FWS's generated `backstage_api_client` (inferred). The other three rows are not yet attributed. The Go-http-client row shares the URP synctool identity and is not yet attributed either. Next: group those five rows by `request.url` and `actor.ip` over 7 days.
+No user entity refs and no unauthenticated callers appear in this window: no scripted user calls through the ingress in these 24 hours. The four `kanopy-service-account` rows are unregistered mesh callers from the table above. The OpenAPI-Generator row matches FWS's generated `backstage_api_client` (inferred). The other three rows are not yet attributed. The Go-http-client row shares the URP synctool identity and is not yet attributed either. The 7-day breakdown below attributes them.
+
+### Splunk result: attribution by URL (7d, 2026-11-17 19:58 to 2026-11-24 19:58 Splunk time)
+
+Same filters, restricted to `kanopy-service-account` and `Go-http-client`, grouped by `request.url` and `actor.ip`. 2,144 events in 91 URL rows; exported to CSV. `actor.ip` is `::ffff:127.0.0.6` (the Istio sidecar) for all mesh traffic and `::1` for requests from inside the Backstage pod, so it separates only those two.
+
+| Caller (attribution) | User agent | Source | Requests | What it queries | Basis |
+|---|---|---|---|---|---|
+| URP, Go release-config sync, under the synctool identity | Go-http-client/1.1 | mesh | 337 | `by-query` with `fields=...spec.releaseConfig.Name,spec.releaseConfig.DisableBackstageSync&filter=spec.releaseConfig.Name` | Fields are URP's release config. URP's Go Backstage client is `go/urp/pkg/services/backstage/client.go` in 10gen/devprod-urp. |
+| Foliage Web Services | OpenAPI-Generator/1.0.0/python | mesh | 51 | `entities?limit=500&filter=kind=group,spec.type=mothra-team&offset=0` | Same filter, page size and offset pagination as `get_entities` in `backstage_mothra_service.py` (10gen/mms). |
+| Minos | python-httpx/0.28.1 | mesh | 26 | 13 × `kind=Group,metadata.annotations.mothra/type=team`, 13 × `kind=Component,metadata.annotations.github.com/project-slug` (`limit=500`) | Same two reads as `backend/app/clients/backstage.py` in 10gen/minos (Minos row above). |
+| Not attributed | node | mesh | 1,512 | 168 × `kind=domain,spec.type=product-area`, then 168 × `kind=component,relations.partOf=domain:default/<d>` for each of 8 domains (ai, atlas, database, deployment, drivers, mobile-edge, product-support, tools); last at 19:00:00 | Unregistered Node callers with a mesh policy: URP API (`urp-sa`), DevProd MCP Gateway, Secateur. A Glean code search for the query pattern found no match. |
+| Backstage MCP actions (inferred) | node-fetch/1.0 | in-pod | 218 | Free-text searches (`fullTextFilterTerm=Atlas Failure`, `billing-platform`, ...), `filter=metadata.name=<n>,kind=<k>,metadata.namespace=default` lookups, field projections, `validate-entity` | The request shapes match the catalog MCP actions (`createQueryCatalogEntitiesAction`, `createGetCatalogEntityAction`), which call `catalog.queryEntities` with the caller's credentials. `::1` means the request came from inside the Backstage pod. The outer caller is most likely the DevProd MCP Gateway, whose service account is unregistered. |
+
+If the MCP row is the gateway, gateway users are resolved as `user:default/kanopy-service-account`, not as themselves, because their user JWT is not what Backstage reads. This is inferred from the actor ID and has not been checked against the gateway's request headers.
+
 
 ### Ruled out (checked, no Backstage dependency found)
 
@@ -250,9 +265,9 @@ No user entity refs and no unauthenticated callers appear in this window: no scr
 ### Suspected but unconfirmed
 
 - Helix / Genome / GOSRE — wfutils validates against Backstage-format catalog entities in `.infra/catalog/` (xgen-cloud/gosre), and SRE tickets cover "backstage entities in kubernetes" (SRE-25601, SRE-25600, SRE-19993, SRE-25641); Genome is described as Helix's "own flavor" of Backstage. Unconfirmed: whether Genome reads the devprod-idp instance or only the entity format from repo YAMLs. Settle with the Genome architecture doc (https://docs.google.com/document/d/17fAHEB1xNoEY8pn6rmdD_dJOj5-EHAD6VXywyl__C68) and wfutils source.
-- Fern (DEVPROD-45007, Backlog) — "fern prefers Backstage + Helix definitions over the legacy per-service catalog"; which Backstage it reads and whether any Fern code does today is unobserved. Settle with the Fern catalog code in the mms repo.
+- Fern (DEVPROD-45007, Backlog) — "fern prefers Backstage + Helix definitions over the legacy per-service catalog"; which Backstage it reads and whether any Fern code does today is unobserved. Settle with the Fern catalog code in the mms repo. Partial evidence (Glean, 2026-11-24): a Go package `pkg/backstage` with a vendored copy at `.vendor/fern+/pkg/backstage` defines entity types loaded from catalog files (`SourcePath` "populated by the loader"). That is a dependency on the entity format, not an API read. No Fern user agent appears among the catalog API callers in the 7-day Splunk window.
 - ArmorCode (ProdSec POV, RNDSEC-4130, In Progress) — research lists Backstage among "secondary integrations" alongside Aegis, Minos, HackerOne, Drone; no integration code observed. Settle with the ArmorCode POV outcome.
-- Direct catalog API callers through the ingress (user tokens) — the in-cluster callers are settled by the mesh policies above. A 24h Splunk window (2026-11-23/24) shows no scripted user callers through the ingress; a 7-day window is still to run. Four unregistered mesh callers are not yet attributed (see the Splunk result above).
+- Direct catalog API callers through the ingress (user tokens) — the in-cluster callers are settled by the mesh policies above. A 24h Splunk window (2026-11-23/24) shows no scripted user callers through the ingress; a 7-day window is still to run. A 7-day breakdown attributes Foliage, Minos, URP and (inferred) MCP actions; a Node sweep of product-area domains (168 domain queries in 7 days) is not attributed (see the Splunk results above).
 - Jira automations and standalone Slack bots — the only observed path is Mothra (webhooks → Jira/Slack) using Backstage team data, covered by the Mothra row; no separate Jira automation rule or Slack bot calling Backstage was found in code search or Glean. Settle with the same API request logs.
 
 ### Notes
