@@ -34,7 +34,7 @@ All times are on 2026-11-25. UTC first, then Pacific (PST, UTC−8).
 | ~15:20 | ~07:20 | The Honeycomb log queue becomes full (1000 of 1000). New log records are refused. | Measured |
 | 15:22:04–15:23:35 | 07:22:04–07:23:35 | Kubernetes kills all 14 original collector pods because they use too much memory (OOMKilled). All 14 kills occur in 91 seconds. Each container restarts in its pod. The canvas says "no OOM kill". That is wrong. | Measured (Thanos: termination reason and time per pod; kubectl for `cc7sq`) |
 | 15:23–15:28 | 07:23–07:28 | Alert "Metrics dashboard: health checks stopped" fires and resolves. | Measured (Slack) |
-| 15:23–15:25 | 07:23–07:25 | The largest burst of refused log records (Evergreen). This burst starts after the memory climb, so it is not the main cause of the kills. | Measured (canvas and Honeycomb); "not the main cause" is inference. |
+| 15:23–15:25 | 07:23–07:25 | The largest burst of refused log records. These are Kubernetes events and container logs from test clusters, sent by a per-task log shipper. They are not from Evergreen's own telemetry. This burst starts after the memory climb, so it is not the main cause of the kills. | Measured (canvas and Honeycomb); "not the main cause" is inference. |
 | 15:24 | 07:24 | Honeycomb accepts data again. Memory on the collectors drops to ~0.6 GB in 2 minutes. | Measured |
 | 15:25:00 | 07:25:00 | The autoscaler adds 6 more pods. Their memory stays near 0.5 GB. The fleet now has 24 pods. | Measured (Thanos pod creation times and container memory) |
 | 15:34 | 07:34 | Alert "Memory pressure / OOM risk" fires. This alert starts the Slack thread. | Measured (Slack) |
@@ -71,7 +71,7 @@ Honeycomb stored every event that it accepted. During the outage, it rejected ne
 These two points are inference. Do a check before you rely on them.
 
 - **Spans:** each span goes to Honeycomb and to S3 at the same time. S3 had 0 failures. Thus, most of the 5 million spans that Honeycomb did not get are probably in the S3 data pipes. Spans that were in memory when a pod was killed are not in S3 either.
-- **Logs:** the collector refused 1.1 million log records. It returned an error to the sender. If Evergreen sent them again, some arrived later. The large log burst at 15:23 looks like Evergreen sending its backlog again.
+- **Logs:** the collector refused 1.1 million log records and returned a retryable error to the sender. These records are Kubernetes events and container logs from test clusters, sent by a per-task log shipper. If that shipper sent them again, some arrived later. Which component ships these logs, and whether it retries, is not yet known.
 
 ## 3. Why it happened
 
@@ -110,8 +110,9 @@ These are the proposed steps, in order of value.
 
 ### Step 3: Verify that senders retry refused data
 
-- Find out if the Evergreen OTLP exporter retries when the collector refuses data.
-- If it retries, refused data arrives late and is not lost. This makes step 1 safe.
+- Evergreen's own telemetry retries refused data for about 30 seconds, then drops it. This applies to traces from the app server and the agent, and to agent metrics. Evergreen does not send logs to the collector. See [evergreen-otlp-retry-research.md](evergreen-otlp-retry-research.md).
+- Identify the log shipper that sends the test-cluster Kubernetes logs, and find out if it retries refused data. These were the 1.1 million log records refused on 2026-11-25.
+- When a sender retries, refused data arrives late and is not lost. This makes step 1 safe.
 
 ### Step 4: Test the change in staging before production
 
@@ -134,5 +135,5 @@ These are the proposed steps, in order of value.
 | Item | How to close it | Blocker |
 |---|---|---|
 | Does S3 have the spans that Honeycomb is missing? | Query the S3 data pipes for spans from 14:25–15:30 UTC. Compare the counts with Honeycomb. The difference also shows how much data the OOM kills deleted from memory. | No known blockers; not started |
-| Did Evergreen retry the refused logs? | Read the Evergreen OTLP exporter retry config and its logs from that time. | No known blockers; not started |
+| Which component ships the test-cluster Kubernetes logs, and does it retry refused data? | Find the per-task log shipper that tags logs with `evergreen.task.id`, then read its exporter retry settings. | No known blockers; not started |
 | Does Honeycomb's follow-up report include sender-side retry or queue guidance? | Read the report on the [incident page](https://status.honeycomb.io/incidents/ry1gjcjn4nq7) when it is published. | Report not yet published |
