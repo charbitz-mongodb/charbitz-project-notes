@@ -7,7 +7,7 @@ Context: [DEVPROD-48378](https://jira.mongodb.org/browse/DEVPROD-48378) (work it
 
 ## Summary
 
-Mothra's webhook queue is a new collection in the Atlas database that already holds webhook dedup. It needs no new infrastructure, account or approval from another team, and costs nothing extra. If Atlas is down, Mothra processes the event in the request, as it does today. The queue stores ids and the structured parts of the Jira changelog, not ticket text, and the worker fetches each issue again from Jira. The first release queues Jira webhooks only.
+Mothra finishes processing each Jira webhook before Mothra sends its HTTP response to Jira, so a slow handler makes Jira time out and drop events, as it did for VULN tickets on 2026-11-14. We add a queue: Mothra saves each event to a new collection in the Atlas database it already uses, sends its response to Jira at once, and processes the event afterwards. Atlas needs no new infrastructure, no help from another team and no extra cost. SQS would need an AWS account that another team controls, and Redis would be a new service for the team to run. The queue does not store ticket text: it keeps ids and the fields Mothra needs, and looks up the rest in Jira when it processes the event. The first release covers Jira webhooks; GitHub, Aha and Monday come later.
 
 ## Background
 
