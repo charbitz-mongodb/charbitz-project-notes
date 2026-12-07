@@ -7,7 +7,7 @@ Context: [DEVPROD-48378](https://jira.mongodb.org/browse/DEVPROD-48378) (work it
 
 ## Summary
 
-Mothra finishes processing each Jira webhook before Mothra sends its HTTP response to Jira, so a slow handler makes Jira time out and drop events, as it did for VULN tickets on 2026-11-14. We add a queue: Mothra saves each event to a new collection in the Atlas database it already uses, sends its response to Jira at once, and processes the event afterwards. Atlas needs no new infrastructure, no help from another team and no extra cost. SQS would need an AWS account that another team controls, and Redis would be a new service for the team to run. The queue does not store ticket text: it keeps ids and the fields Mothra needs, and looks up the rest in Jira when it processes the event. The first release covers Jira webhooks; GitHub, Aha and Monday come later.
+Mothra finishes processing each Jira webhook before Mothra sends its HTTP response to Jira, so a slow handler makes Jira time out and drop events, as it did for VULN tickets on 2026-11-14. We add a queue: Mothra saves each event to a new collection in the Atlas database it already uses, sends its response to Jira at once, and processes the event afterwards. Atlas needs no new infrastructure, no help from another team and no extra cost. SQS would need an AWS account that another team controls, and Redis would be a new service for the team to run. The first release queues Jira link webhooks, which contain only ids, so the queue stores no ticket text and needs no new security review. We then measure the other webhook routes. If they come close to the 20 s limit, we give Mothra more workers, and we queue issue webhooks only if the issue handler itself is slow.
 
 ## Background
 
@@ -30,10 +30,12 @@ What we have today:
 Constraints:
 
 * Mothra's data is classified Confidential, with MSI (VULN data) and CI (HELP data).
-* MongoDB policy: "If you don't need it, don't collect it." Confidential data needs entitlement reviews, documented controls, logged access and a defined retention period.
-* A full Jira payload can hold customer data, for example a log pasted into a HELP comment. That makes it Highly Confidential, which also needs a CISO risk assessment and per-person access approval.
-* Jira Data Center cannot return one changelog entry by id, so the queue must keep the changelog data the handlers use.
+* MongoDB policy: "If you don't need it, don't collect it." Standalone ids are Internal Use Only. Confidential data needs entitlement reviews, documented controls, logged access and a defined retention period.
+* A full Jira issue payload can hold customer data, for example a log pasted into a HELP comment. That makes it Highly Confidential, which also needs a CISO risk assessment and per-person access approval. A security review of new storage for this data takes a long time.
+* Jira link payloads contain only ids and link type names (114,389 events in 30 days).
+* For issue events, Jira Data Center cannot return one changelog entry by id, so a queued issue event must keep the changelog values the handlers use. Some of those values are employee names, which are MSI.
 * The GitHub `push`, Aha and Monday handlers read payload content that no API returns later.
+* Each pod runs one sync worker, so a handler that stays in the request still blocks the requests behind it, including the step that queues a link event.
 * Money does not decide this choice: every option costs little.
 
 ## Problem
@@ -54,17 +56,19 @@ Ranked in priority order:
 
 ## Solutions
 
-### Option 1: Atlas collection, ids and structured changelog values
+### Option 1: Atlas collection, link events first
 
-The web tier writes an event record to a new collection in `mothra_ops` and returns 202. Link events are stored as they arrive, because they contain only ids. Issue events keep the issue key, the event type and the changelog items. For each changed field the record keeps the field name, and it keeps the old and new values only for structured fields such as status, labels and assignee. Free-text fields such as description are recorded as changed, with no text. The worker fetches the issue's current fields from Jira, rebuilds the event, and calls the existing handlers unchanged.
+The web tier writes each `/jira/link` event to a new collection in `mothra_ops`, exactly as it arrives, and returns 202. A worker processes the stored events with the existing link handler. The records hold only ids and link type names, which are Internal Use Only, the same class as the dedup keys already in `mothra_ops`. So the queue stores no ticket text, needs no allowlist and no Jira fetch, and adds no new classification.
 
-This option needs no new secret, account or access. The team writes the queue logic itself (claim, retry, failed status, metrics) and needs a real MongoDB in CI to test it. The costs are one Jira call per event in the worker, an allowlist of structured fields that must stay in step with the handlers, and issue fields that can be newer than the event. The record still holds employee names (assignee values), which are MSI, so the team documents its controls and retention periods before it ships. Human access to the database is read-only, so reprocessing needs a script or an admin route.
+The work then goes in three steps. First, we measure the time per request for `/jira/issue`, `/github/`, `/aha/` and `/monday/`; Mothra already records it. Second, if any of those routes comes close to 20 s, we raise Mothra's worker or thread count, which is a configuration change and adds no storage. Third, we queue issue events only if the issue handler itself is slow. An issue record would keep the issue key, the event type and the changed field names, with old and new values only for structured fields such as status and labels. The worker would fetch the issue's current fields from Jira. That record holds employee names from assignee changes, which are MSI, so this step needs documented controls and retention periods.
 
-### Option 1b: Atlas collection, encrypted full payloads
+This option needs no new secret, account or access. The team writes the queue logic itself (claim, retry, failed status, metrics) and needs a real MongoDB in CI to test it. Human access to the database is read-only, so reprocessing needs a script or an admin route.
 
-This option uses the same collection and logic as Option 1, but stores the full payload, encrypted by the app with client-side field-level encryption. People who read the collection see ciphertext. The worker decrypts the payload and calls the handlers unchanged, so there is no Jira fetch and no allowlist, replay is exact, and GitHub, Aha and Monday can use the queue too.
+### Option 1b: Atlas collection, encrypted full payloads (not pursued)
 
-A full payload can hold customer data, so this option must meet the Highly Confidential requirements. Four are not met today, and each needs another team: the Mana group must be in entitlement-review scope, the Secure Internal Deployment Standards must be read, the CISO team must do a risk assessment, and each person's access needs approval. Setup also adds an encryption library, a key secret per environment, and key rotation.
+This option stores the full payload of every webhook, encrypted by the app with client-side field-level encryption. The handlers run unchanged, replay is exact, and GitHub, Aha and Monday can use the queue too.
+
+We do not pursue it. A full payload can hold customer data, so it must meet the Highly Confidential requirements. Four are not met today, and each needs another team: entitlement-review scope for the Mana group, the Secure Internal Deployment Standards, a CISO risk assessment, and per-person access approval. That review takes a long time. The sources it would add are low volume (Monday had 21 events in 30 days) and did not cause the incidents, and more workers protect the other routes without storing anything. It also goes against "If you don't need it, don't collect it". We would reconsider it only if a GitHub, Aha or Monday handler is measured near 20 s and more workers do not fix it.
 
 ### Option 2: SQS
 
@@ -76,26 +80,26 @@ RQ gives retries and a failed-job registry. Kanopy has no managed Redis, so the 
 
 ## Evaluation
 
-| Criterion | 1: Atlas, ids | 1b: Atlas, encrypted payloads | 2: SQS | 3: RQ/Redis |
+| Criterion | 1: Atlas, links first | 1b: Atlas, encrypted payloads | 2: SQS | 3: RQ/Redis |
 |-|-|-|-|-|
 | 1. No loss when unavailable | Yes | Yes | Yes; adds AWS to the path | Yes; adds a Redis pod |
-| 2. Meets handling requirements | Yes, with documented controls and retention | Not yet: 4 items need other teams | Yes | Not checked |
+| 2. Meets handling requirements | Yes: link records are Internal Use; issue records need documented controls | Not yet: 4 items need other teams | Yes | Not checked |
 | 3. No other team needed | Yes | No | No: AWS account | Yes |
 | 4. Maintenance | None beyond today | Key rotation, audit review | Low; account risk | High |
 | 5. On-call with existing access | Read yes; reprocess by script | Read ids only; reprocess by script | Needs AWS console | Needs `kubectl exec` |
 | 6. Built-in queue features | No | No | Yes | Partly |
 | 7. Infrastructure cost | None extra | Auditing adds 10% to the project's cluster cost | \$0.40–\$0.50 per million requests | Not priced |
-| Sources in the first release | Jira | All | Not assessed | Not assessed |
+| Sources in the first release | Jira links | All | Not assessed | Not assessed |
 
 ## Conclusion
 
-We use Option 1 for Jira. It is the only option that meets both mandatory criteria and needs no other team. It adds no dependency to the webhook path, because dedup already uses the same cluster. It also follows the policy rule not to collect what we do not need: Mothra keeps no ticket text. Compared with SQS, we write the retry and failure handling ourselves, which is small for one worker.
+We use Option 1 and start with Jira link events. It is the only option that meets both mandatory criteria and needs no other team. Link records hold only ids, so the queue stores nothing more sensitive than Mothra already stores, and no new security review is needed. It adds no dependency to the webhook path, because dedup already uses the same cluster. Compared with SQS, we write the retry and failure handling ourselves, which is small for one worker.
 
 The recommendation moved away from the 2026-11-30 discussion for two reasons found after it. SQS needs an AWS account that Mothra does not control and that is being deprecated. RQ needs a Redis service that the team would have to operate.
 
-Option 1b is the later plan for GitHub `push`, Aha and Monday, whose handlers need payload content that no API returns later. It waits on four items from other teams. One of them, the entitlement reviews, is also a gap for the data Mothra stores today, so it gets its own ticket now.
+We do not pursue Option 1b. Storing full payloads would start a long security review, for sources that are low volume and did not cause the incidents.
 
-The risks and how we manage them are as follows. If a handler starts to read a changelog value outside the allowlist, it gets nothing, so a test compares the allowlist with what the handlers read. A slow Jira fetch delays only the worker, and the wait-time alert shows it. A deleted issue cannot be fetched, so its record keeps the ids the handler needs. If Mothra later needs several workers with per-issue ordering, SQS becomes the better fit, so the enqueue call sits behind one function.
+The risk of link-first is that the other routes still run in the request on one worker per pod. A slow issue, GitHub or Aha handler can still delay the requests behind it past 20 s, and the ticket's "Done when" (no 20 s timeouts for 30 days) would fail. We manage it in order: measure those routes, add workers if they come close to 20 s, and queue issue events if the issue handler itself is slow. The entitlement-review gap for the Mana group applies to the data Mothra stores today, so it gets its own ticket now. If Mothra later needs several workers with per-issue ordering, SQS becomes the better fit, so the enqueue call sits behind one function.
 
 ## Appendix: evidence
 
@@ -105,6 +109,8 @@ Mothra and Atlas (checked 2026-12-03 to 2026-12-07):
 * Cluster0: dedicated M10, 2 GB RAM, 10 GB storage included, from \$0.08/hr, auto-scaling M10 to M20. Encrypted at rest by default; no customer-managed keys (Atlas UI, 2026-12-07).
 * Access: a [Mana group](https://mana.corp.mongodb.com/resources/67325ff252ad435b45172176). Atlas UI data roles apply to the whole project, so every member can read every collection in Data Explorer. The org signs in through Okta with MFA. The group is probably not in entitlement-review scope (not confirmed). Database auditing can be turned on for one collection on an M10. Its settings apply to every cluster in the project, and it adds 10% to the hourly cost of the project's dedicated clusters ([Atlas database auditing](https://www.mongodb.com/docs/atlas/database-auditing/), [Atlas additional services](https://www.mongodb.com/docs/atlas/billing/additional-services/)). Not checked: whether explicit field-level encryption needs anything from Atlas on an M10.
 * Tests fake the dedup collection with `MagicMock` (`tests/test_webhook_dedup.py`).
+* Every route records `mothra_http_request_duration_seconds` (`mothra/app.py:399`), and the Aha, Jira and Monday routes also have their own histograms. The metric measures time inside Flask only, not the time a request waits behind the busy worker, so it is lower than the time Jira waits.
+* Production runs gunicorn with `--workers=1` (sync) on 2 replicas (`environments/production.yml`).
 
 AWS and Kanopy:
 
@@ -117,7 +123,7 @@ AWS and Kanopy:
 Policy:
 
 * Mothra's classification: Confidential, MI/MSI/CI (`environments/production.yml`, `security:`).
-* ISQMS v7.0, Annex A table 1: employee work email addresses are Internal Use Only. Customer system data, support metadata and PII that customers give MongoDB are Confidential. Customer data such as logs, and PII of our customers' consumers, are Highly Confidential.
+* ISQMS v7.0, Annex A table 1: "Standalone IDs: Account/cluster IDs, support case IDs etc., without being linked to any customer/customer sensitive information" are Internal Use Only, and so are employee work email addresses. Customer system data, support metadata and PII that customers give MongoDB are Confidential. Customer data such as logs, and PII of our customers' consumers, are Highly Confidential.
 * ISQMS v7.0, Annex A table 3: Confidential needs MongoDB-only access, entitlement reviews and secure disposal. Highly Confidential adds MFA, logged and monitored access, and required encryption. Section 7: an application that stores CSI or MSI must follow the Secure Internal Deployment Standards. That page was not readable on 2026-12-07.
 * [Information Classification and Handling Procedure v6.0](https://drive.google.com/file/d/11K1BCl6_lhXZTXX92PZXGqC8wHY1z_ge/view): "If you don't need it, don't collect it" and entitlement reviews for every system with non-public information (section 3). Documented controls, logged access, and a CISO risk assessment for Highly Confidential (section 4.2). Customer Information generally falls under Highly Confidential, with per-person access approval (section 5). Systems with CSI or MSI need integrity and audit controls, AES-128 or stronger at rest, and retention controls (section 6). No indefinite retention; temporary customer data is wiped within 180 days (section 7). We have not read the logging and monitoring policy, so whether Okta sign-in logs meet "logged access" is open.
 * [Information Asset Management Policy v7.0](https://drive.google.com/file/d/1hWn5nxWZo_xMCeImF4kbkYS8XgM2-pmJ/view), table 1: employee names, email addresses and telephone numbers are MSI.

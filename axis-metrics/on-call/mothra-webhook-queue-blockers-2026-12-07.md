@@ -8,6 +8,31 @@ Labels: **Measured** = read in code, a log or a live system on 2026-12-07. **Doc
 
 No blocker that only another team can clear stops the Jira-first release from starting. What stops a clean start is three gaps in our own design. The changelog allowlist is incomplete. The record design says nothing about `/jira/version` events or the webhook actor that a BF handler reads. The ticket's Goal says "all webhook processing", but the plan covers Jira only. Two items depend on other teams: the Mana group's UER scope, which is a gap Mothra already has, not one the queue creates, and the Jira server logs for the first "Done when" check. Neither blocks implementation. The split between Jira and the other sources is right, because the evidence for each source differs. The split inside Jira (link as received, issue events rebuilt) is the brittle part. It can collapse into one Jira rule.
 
+## Update: link-first decision (later on 2026-12-07)
+
+The plan changed after this research ([memo](mothra-webhook-queue-backend.md), Option 1 and Conclusion):
+
+* The first release queues `/jira/link` only, with each payload stored as it arrives. Link payloads hold ids and link type names only (114,389 events in 30 days, Splunk), which ISQMS Annex A table 1 lists as Internal Use Only ("Standalone IDs"). No new security review is needed.
+* Issue events are queued later, and only if the issue handler itself is measured slow. Until then, sections 1.2 and 1.3 (allowlist, actor, `/jira/version`) and the round-trip test are deferred, not dropped.
+* Option 1b (encrypted full payloads) is not pursued. Section 2.3 and items 14-15 in section 3 no longer apply.
+* New risk: GitHub, Aha, Monday and issue handlers still run in the request on one sync worker per pod (`environments/production.yml`, `--workers=1`). A slow one delays the requests behind it, including link enqueues, so the "Done when" can still fail. `mothra_http_request_duration_seconds` (`mothra/app.py:399`) measures time inside Flask only, so it is lower than the time Jira waits.
+* Separate finding: Sentry probably receives parts of Jira issue payloads today. `stack_frame_variables` is in denylist mode (`mothra/sentry_config.py:33-36`, Measured). The denylist holds only credential keys and IP headers (`REDACTION_DENYLIST` and `DEFAULT_PII_DENYLIST`, `mothra/log_redaction.py`, Measured). Request bodies are off (`http_bodies: []` and `max_request_body_size="never"`, `mothra/sentry_config.py:27,177`, Measured). So on a handler exception, the frame's local variables, including `event_json` and the parsed issue objects, go to Sentry. Sentry shortens long values by default, so these would be partial payloads. Confirmed on 2026-12-07 in Sentry issue MOTHRA-2B (`/jira/issue`, VULN handler, event of 2026-12-04 02:03 UTC, Measured): the frame variables of `services/jira/issues/builder.py` hold the new ticket's fields, including the full description text copied from the VULN ticket (repository URL and the CVE table), cut off with "...". The breadcrumbs also hold Mothra's log lines for the request. Response headers show as `[REDACTED]`. Not checked: the variables of the frames below `mothra/jira_listeners/vuln.py`, for example `event_json` in `mothra/app.py`. This copy of ticket data exists whatever the queue stores. Fix: put `stack_frame_variables` in allowlist mode, or turn it off for the web app.
+
+Link-first next steps:
+
+| # | Action | Owner | Blocker? |
+|-|-|-|-|
+| A | Edit the ticket Goal to the link-first plan; file a follow-up for issue events and the other sources | Team | Yes, for start |
+| B | Measure p99 and max request time for `/jira/issue`, `/github/`, `/aha/` and `/monday/` over 30 days | Team | Yes, for ship (decides C and D) |
+| C | If a route comes close to 20 s, raise gunicorn's worker or thread count | Team | Yes, for ship if B finds a slow route |
+| D | If the issue handler itself is slow, queue issue events (sections 1.2, 1.3) | Team | No for link-first |
+| E | One staging enqueue to check the service user's role (1.5) | Team (project owner if it fails) | Yes, for ship if it fails |
+| F | Queue logic, the queue-unavailable test, alerts in staging, and the runbook (1.7, 1.8) | Team | Work items |
+| G | Retention for done and failed link records (1.11) | Team | Yes, for ship |
+| H | File the UER-scope ticket for the Mana group (1.9; a gap Mothra already has) | Whoever runs Mana UERs | No |
+| I | Ask the Jira platform team to check webhook timeouts 30 days after rollout (1.8) | Jira platform team | No; needed to close |
+| J | Sentry frame variables hold ticket text (confirmed in MOTHRA-2B). No change planned: the team judged it not critical | Team | No (separate from the queue) |
+
 ## 1. Blockers
 
 ### 1.1 What blocks what
